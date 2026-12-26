@@ -40,6 +40,7 @@ pub use thread_attachment::ThreadAttachmentPage;
 pub use thread_goal::ThreadGoal;
 pub use thread_goal::ThreadGoalStatus;
 pub use thread_metadata::Anchor;
+pub use thread_metadata::BackfillRow;
 pub use thread_metadata::BackfillStats;
 pub use thread_metadata::ExtractionOutcome;
 pub use thread_metadata::SortDirection;

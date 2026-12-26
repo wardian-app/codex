@@ -11,6 +11,7 @@ pub(crate) mod config;
 mod images;
 pub(crate) mod list;
 mod maintenance;
+mod backfill_index;
 pub(crate) mod metadata;
 mod model_context;
 mod ordinal;

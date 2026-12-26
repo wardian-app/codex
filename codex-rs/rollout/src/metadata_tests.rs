@@ -4,6 +4,7 @@ use super::*;
 use crate::CompactedItem;
 use crate::RolloutItem;
 use crate::RolloutLine;
+use crate::state_db::normalize_cwd_for_state_db;
 use chrono::DateTime;
 use chrono::NaiveDateTime;
 use chrono::Timelike;
@@ -393,12 +394,14 @@ async fn backfill_sessions_resumes_from_watermark_and_marks_complete() {
 
     let first_id = ThreadId::from_string(&first_uuid.to_string()).expect("first thread id");
     let second_id = ThreadId::from_string(&second_uuid.to_string()).expect("second thread id");
-    assert_eq!(
+    // The checkpoint passed this rollout but it has no row, so completion repairs it.
+    // `resume_keeps_covered_rows_and_repairs_missing_ones` checks that resume does not start over.
+    assert!(
         runtime
             .get_thread(first_id)
             .await
-            .expect("get first thread"),
-        None
+            .expect("get first thread")
+            .is_some()
     );
     assert!(
         runtime

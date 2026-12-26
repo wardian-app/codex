@@ -64,18 +64,9 @@ WHERE id = 1
     /// Persist rollout metadata backfill progress.
     pub async fn checkpoint_backfill(&self, watermark: &str) -> anyhow::Result<()> {
         self.ensure_backfill_state_row().await?;
-        sqlx::query(
-            r#"
-UPDATE backfill_state
-SET status = ?, last_watermark = ?, updated_at = ?
-WHERE id = 1
-            "#,
-        )
-        .bind(crate::BackfillStatus::Running.as_str())
-        .bind(watermark)
-        .bind(Utc::now().timestamp())
-        .execute_with_busy_retry(self.pool.as_ref())
-        .await?;
+        checkpoint_backfill_query(watermark)
+            .execute_with_busy_retry(self.pool.as_ref())
+            .await?;
         Ok(())
     }
 
@@ -106,6 +97,22 @@ WHERE id = 1
     async fn ensure_backfill_state_row(&self) -> anyhow::Result<()> {
         ensure_backfill_state_row_in_pool(self.pool.as_ref()).await
     }
+}
+
+/// Shared by the standalone checkpoint and the batch that commits its rows with it.
+pub(super) fn checkpoint_backfill_query(
+    watermark: &str,
+) -> sqlx::query::Query<'_, Sqlite, sqlx::sqlite::SqliteArguments> {
+    sqlx::query(
+        r#"
+UPDATE backfill_state
+SET status = ?, last_watermark = ?, updated_at = ?
+WHERE id = 1
+            "#,
+    )
+    .bind(crate::BackfillStatus::Running.as_str())
+    .bind(watermark)
+    .bind(Utc::now().timestamp())
 }
 
 #[cfg(test)]

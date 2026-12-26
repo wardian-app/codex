@@ -11,6 +11,13 @@ const EXCLUDE_ATTACHED_THREADS: &str = " AND threads.attached_thread_parent_id I
 
 impl StateRuntime {
     pub async fn get_thread(&self, id: ThreadId) -> anyhow::Result<Option<crate::ThreadMetadata>> {
+        Self::get_thread_from(self.pool.as_ref(), id).await
+    }
+
+    async fn get_thread_from<'c>(
+        executor: impl sqlx::Executor<'c, Database = Sqlite>,
+        id: ThreadId,
+    ) -> anyhow::Result<Option<crate::ThreadMetadata>> {
         let row = sqlx::query(
             r#"
 SELECT
@@ -65,7 +72,7 @@ WHERE threads.id = ?
             "#,
         )
         .bind(id.to_string())
-        .fetch_optional(self.pool.as_ref())
+        .fetch_optional(executor)
         .await?;
         row.map(|row| ThreadRow::try_from_row(&row).and_then(ThreadMetadata::try_from))
             .transpose()
@@ -314,6 +321,16 @@ ORDER BY depth ASC, child_thread_id ASC
         parent_thread_id: ThreadId,
         child_thread_id: ThreadId,
     ) -> anyhow::Result<()> {
+        Self::spawn_edge_if_absent_query(parent_thread_id, child_thread_id)
+            .execute_with_busy_retry(self.pool.as_ref())
+            .await?;
+        Ok(())
+    }
+
+    fn spawn_edge_if_absent_query(
+        parent_thread_id: ThreadId,
+        child_thread_id: ThreadId,
+    ) -> sqlx::query::Query<'static, Sqlite, sqlx::sqlite::SqliteArguments> {
         sqlx::query(
             r#"
 INSERT INTO thread_spawn_edges (
@@ -327,9 +344,6 @@ ON CONFLICT(child_thread_id) DO NOTHING
         .bind(parent_thread_id.to_string())
         .bind(child_thread_id.to_string())
         .bind(crate::DirectionalThreadSpawnEdgeStatus::Open.as_ref())
-        .execute_with_busy_retry(self.pool.as_ref())
-        .await?;
-        Ok(())
     }
 
     async fn insert_thread_spawn_edge_from_source_if_absent(
@@ -713,12 +727,19 @@ ON CONFLICT(id) DO NOTHING
         thread_id: ThreadId,
         memory_mode: &str,
     ) -> anyhow::Result<bool> {
-        let result = sqlx::query("UPDATE threads SET memory_mode = ? WHERE id = ?")
-            .bind(memory_mode)
-            .bind(thread_id.to_string())
+        let result = Self::thread_memory_mode_query(thread_id, memory_mode)
             .execute_with_busy_retry(self.pool.as_ref())
             .await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    fn thread_memory_mode_query(
+        thread_id: ThreadId,
+        memory_mode: &str,
+    ) -> sqlx::query::Query<'_, Sqlite, sqlx::sqlite::SqliteArguments> {
+        sqlx::query("UPDATE threads SET memory_mode = ? WHERE id = ?")
+            .bind(memory_mode)
+            .bind(thread_id.to_string())
     }
 
     pub async fn update_thread_title(
@@ -954,6 +975,21 @@ WHERE id = ?
         memory_mode: Option<&str>,
         recency_at: Option<DateTime<Utc>>,
     ) -> anyhow::Result<()> {
+        self.upsert_thread_metadata_query(metadata, creation_memory_mode, memory_mode, recency_at)?
+            .execute_with_busy_retry(self.pool.as_ref())
+            .await?;
+        self.insert_thread_spawn_edge_from_source_if_absent(metadata.id, metadata.source.as_str())
+            .await?;
+        Ok(())
+    }
+
+    fn upsert_thread_metadata_query<'a>(
+        &self,
+        metadata: &'a crate::ThreadMetadata,
+        creation_memory_mode: Option<&'a str>,
+        memory_mode: Option<&'a str>,
+        recency_at: Option<DateTime<Utc>>,
+    ) -> anyhow::Result<sqlx::query::Query<'a, Sqlite, sqlx::sqlite::SqliteArguments>> {
         let recency_at = recency_at
             .map(|at| self.allocate_thread_recency_at(at))
             .transpose()?;
@@ -964,7 +1000,7 @@ WHERE id = ?
         // read/modify/write is not atomic. Preserve non-null SQLite git fields here so
         // an explicit metadata update cannot be lost if a stale rollout upsert lands later.
         // Daybreak and project choices are insert-only here; explicit changes use their setters.
-        sqlx::query(
+        Ok(sqlx::query(
             r#"
 INSERT INTO threads (
     id,
@@ -1108,12 +1144,87 @@ ON CONFLICT(id) DO UPDATE SET
         .bind(recency_at.map(datetime_to_epoch_millis))
         .bind(recency_at.map(datetime_to_epoch_millis))
         .bind(recency_at.map(datetime_to_epoch_millis))
-        .bind(memory_mode)
-        .execute_with_busy_retry(self.pool.as_ref())
-        .await?;
-        self.insert_thread_spawn_edge_from_source_if_absent(metadata.id, metadata.source.as_str())
+        .bind(memory_mode))
+    }
+
+    /// Selected rollout and update time in milliseconds of every indexed thread, by thread ID.
+    pub async fn thread_rollout_selections(
+        &self,
+    ) -> anyhow::Result<std::collections::HashMap<String, (PathBuf, i64)>> {
+        let rows: Vec<(String, String, i64)> =
+            sqlx::query_as("SELECT id, rollout_path, updated_at_ms FROM threads")
+                .fetch_all(self.pool.as_ref())
+                .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, path, updated_at_ms)| (id, (PathBuf::from(path), updated_at_ms)))
+            .collect())
+    }
+
+    /// Write backfilled rows, and the checkpoint if given, in one commit.
+    ///
+    /// Both callbacks run while this call holds SQLite's writer lock. If `is_current` rejects any
+    /// row, nothing is written and the rejected indexes are returned. `may_replace` decides whether
+    /// a row that already exists may be updated. An error can also mean that the commit's outcome
+    /// is unknown, so callers must be able to repeat the write.
+    pub async fn write_backfill_rows(
+        &self,
+        rows: &[&crate::BackfillRow],
+        watermark: Option<&str>,
+        is_current: impl Fn(usize) -> bool,
+        may_replace: impl Fn(usize, &crate::ThreadMetadata) -> bool,
+    ) -> anyhow::Result<Vec<usize>> {
+        let mut tx = self.pool.begin_immediate().await?;
+        let changed: Vec<usize> = (0..rows.len()).filter(|row| !is_current(*row)).collect();
+        if !changed.is_empty() {
+            tx.rollback().await?;
+            return Ok(changed);
+        }
+        for (index, row) in rows.iter().enumerate() {
+            let mut metadata = row.metadata.clone();
+            let existing = Self::get_thread_from(&mut *tx, metadata.id).await?;
+            // Paginated metadata updates are SQLite-only. Use the rollout mode to seed a
+            // missing row, then keep the value from SQLite.
+            let restore_memory_mode = existing.is_none()
+                || matches!(
+                    metadata.history_mode,
+                    codex_protocol::protocol::ThreadHistoryMode::Legacy
+                );
+            if let Some(existing) = existing.as_ref() {
+                if !may_replace(index, existing) {
+                    continue;
+                }
+                metadata.prefer_existing_git_info(existing);
+                metadata.prefer_existing_explicit_title(existing);
+                // SQLite-only edits advance the row past the rollout's modification time.
+                metadata.updated_at = metadata.updated_at.max(existing.updated_at);
+            }
+            self.upsert_thread_metadata_query(
+                &metadata, /*creation_memory_mode*/ None, /*memory_mode*/ None,
+                /*recency_at*/ None,
+            )?
+            .execute(&mut *tx)
             .await?;
-        Ok(())
+            if let Some(parent) =
+                thread_spawn_parent_thread_id_from_source_str(metadata.source.as_str())
+            {
+                Self::spawn_edge_if_absent_query(parent, metadata.id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            if restore_memory_mode {
+                Self::thread_memory_mode_query(metadata.id, &row.memory_mode)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        if let Some(watermark) = watermark {
+            super::backfill::checkpoint_backfill_query(watermark)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(Vec::new())
     }
 
     /// Build metadata using the provider configured for this state runtime.

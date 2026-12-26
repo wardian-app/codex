@@ -1,10 +1,10 @@
 use crate::ARCHIVED_SESSIONS_SUBDIR;
 use crate::RolloutItem;
 use crate::SESSIONS_SUBDIR;
+use crate::backfill_index::RolloutIndexer;
 use crate::compression;
 use crate::recorder::RolloutRecorder;
 use crate::rollout_file_name::RolloutFileName;
-use crate::state_db::normalize_cwd_for_state_db;
 use chrono::DateTime;
 use chrono::NaiveDateTime;
 use chrono::Timelike;
@@ -14,11 +14,8 @@ use codex_protocol::ThreadId;
 use codex_protocol::protocol::SessionMeta;
 use codex_protocol::protocol::SessionMetaLine;
 use codex_protocol::protocol::SessionSource;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_state::BackfillState;
-use codex_state::BackfillStats;
 use codex_state::BackfillStatus;
-use codex_state::DB_ERROR_METRIC;
 use codex_state::DB_METRIC_BACKFILL;
 use codex_state::DB_METRIC_BACKFILL_DURATION_MS;
 use codex_state::ExtractionOutcome;
@@ -29,7 +26,7 @@ use std::path::PathBuf;
 use tracing::info;
 use tracing::warn;
 
-const BACKFILL_BATCH_SIZE: usize = 200;
+pub(crate) const BACKFILL_BATCH_SIZE: usize = 200;
 #[cfg(not(test))]
 const BACKFILL_LEASE_SECONDS: i64 = 900;
 #[cfg(test)]
@@ -268,115 +265,20 @@ pub(crate) async fn backfill_sessions_with_lease(
         }
     }
 
-    let sessions_root = codex_home.join(SESSIONS_SUBDIR);
-    let archived_root = codex_home.join(ARCHIVED_SESSIONS_SUBDIR);
-    let mut rollout_paths: Vec<BackfillRolloutPath> = Vec::new();
-    for (root, archived) in [(sessions_root, false), (archived_root, true)] {
-        if !tokio::fs::try_exists(&root).await.unwrap_or(false) {
-            continue;
-        }
-        match collect_rollout_paths(&root).await {
-            Ok(paths) => {
-                rollout_paths.extend(paths.into_iter().map(|path| BackfillRolloutPath {
-                    watermark: backfill_watermark_for_path(codex_home, &path),
-                    path,
-                    archived,
-                }));
-            }
-            Err(err) => {
-                warn!(
-                    "failed to collect rollout paths under {}: {err}",
-                    root.display()
-                );
-            }
-        }
-    }
-    rollout_paths.sort_by(|a, b| a.watermark.cmp(&b.watermark));
+    let mut rollout_paths = discover_rollouts(codex_home).await;
     if let Some(last_watermark) = backfill_state.last_watermark.as_deref() {
         rollout_paths.retain(|entry| entry.watermark.as_str() > last_watermark);
     }
 
-    let mut stats = BackfillStats {
-        scanned: 0,
-        upserted: 0,
-        failed: 0,
-    };
+    let mut indexer = RolloutIndexer::new(runtime, codex_home, default_provider);
     let mut last_watermark = backfill_state.last_watermark.clone();
     for batch in rollout_paths.chunks(BACKFILL_BATCH_SIZE) {
-        for rollout in batch {
-            stats.scanned = stats.scanned.saturating_add(1);
-            match extract_metadata_from_rollout(&rollout.path, default_provider).await {
-                Ok(outcome) => {
-                    if outcome.parse_errors > 0
-                        && let Some(ref metric_client) = metric_client
-                    {
-                        let _ = metric_client.counter(
-                            DB_ERROR_METRIC,
-                            outcome.parse_errors as i64,
-                            &[("stage", "backfill_sessions")],
-                        );
-                    }
-                    let mut metadata = outcome.metadata;
-                    metadata.cwd = normalize_cwd_for_state_db(&metadata.cwd);
-                    let memory_mode = outcome.memory_mode.unwrap_or_else(|| "enabled".to_string());
-                    let existing_metadata = runtime.get_thread(metadata.id).await.ok().flatten();
-                    // Paginated metadata updates are SQLite-only. Use the rollout mode to seed a
-                    // missing row, then keep the value from SQLite.
-                    let restore_memory_mode_from_rollout = existing_metadata.is_none()
-                        || matches!(metadata.history_mode, ThreadHistoryMode::Legacy);
-                    if let Some(existing_metadata) = existing_metadata.as_ref() {
-                        metadata.prefer_existing_git_info(existing_metadata);
-                        metadata.prefer_existing_explicit_title(existing_metadata);
-                    }
-                    if rollout.archived && metadata.archived_at.is_none() {
-                        let fallback_archived_at = metadata.updated_at;
-                        metadata.archived_at = file_modified_time_utc(&rollout.path)
-                            .await
-                            .or(Some(fallback_archived_at));
-                    }
-                    if let Err(err) = runtime.upsert_thread(&metadata).await {
-                        stats.failed = stats.failed.saturating_add(1);
-                        warn!("failed to upsert rollout {}: {err}", rollout.path.display());
-                    } else {
-                        if restore_memory_mode_from_rollout
-                            && let Err(err) = runtime
-                                .set_thread_memory_mode(metadata.id, memory_mode.as_str())
-                                .await
-                        {
-                            stats.failed = stats.failed.saturating_add(1);
-                            warn!(
-                                "failed to restore memory mode for {}: {err}",
-                                rollout.path.display()
-                            );
-                            continue;
-                        }
-                        stats.upserted = stats.upserted.saturating_add(1);
-                    }
-                }
-                Err(err) => {
-                    stats.failed = stats.failed.saturating_add(1);
-                    warn!(
-                        "failed to extract rollout {}: {err}",
-                        rollout.path.display()
-                    );
-                }
-            }
-        }
-
-        if let Some(last_entry) = batch.last() {
-            if let Err(err) = runtime
-                .checkpoint_backfill(last_entry.watermark.as_str())
-                .await
-            {
-                warn!(
-                    "failed to checkpoint backfill at {}: {err}",
-                    codex_home.display()
-                );
-            } else {
-                last_watermark = Some(last_entry.watermark.clone());
-            }
+        if indexer.index_batch(batch).await {
+            last_watermark = batch.last().map(|rollout| rollout.watermark.clone());
         }
     }
+    indexer.settle().await;
+    let stats = indexer.stats;
     if let Err(err) = runtime
         .mark_backfill_complete(last_watermark.as_deref())
         .await
@@ -416,10 +318,39 @@ pub(crate) async fn backfill_sessions_with_lease(
 }
 
 #[derive(Debug, Clone)]
-struct BackfillRolloutPath {
-    watermark: String,
-    path: PathBuf,
-    archived: bool,
+pub(crate) struct BackfillRolloutPath {
+    pub(crate) watermark: String,
+    pub(crate) path: PathBuf,
+    pub(crate) archived: bool,
+}
+
+/// Every active and archived rollout, in checkpoint order.
+pub(crate) async fn discover_rollouts(codex_home: &Path) -> Vec<BackfillRolloutPath> {
+    let sessions_root = codex_home.join(SESSIONS_SUBDIR);
+    let archived_root = codex_home.join(ARCHIVED_SESSIONS_SUBDIR);
+    let mut rollout_paths: Vec<BackfillRolloutPath> = Vec::new();
+    for (root, archived) in [(sessions_root, false), (archived_root, true)] {
+        if !tokio::fs::try_exists(&root).await.unwrap_or(false) {
+            continue;
+        }
+        match collect_rollout_paths(&root).await {
+            Ok(paths) => {
+                rollout_paths.extend(paths.into_iter().map(|path| BackfillRolloutPath {
+                    watermark: backfill_watermark_for_path(codex_home, &path),
+                    path,
+                    archived,
+                }));
+            }
+            Err(err) => {
+                warn!(
+                    "failed to collect rollout paths under {}: {err}",
+                    root.display()
+                );
+            }
+        }
+    }
+    rollout_paths.sort_by(|a, b| a.watermark.cmp(&b.watermark));
+    rollout_paths
 }
 
 fn backfill_watermark_for_path(codex_home: &Path, path: &Path) -> String {

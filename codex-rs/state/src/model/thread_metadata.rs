@@ -588,6 +588,15 @@ pub(crate) fn epoch_seconds_to_datetime(value: i64) -> Result<DateTime<Utc>> {
         .ok_or_else(|| anyhow::anyhow!("invalid unix timestamp seconds: {value}"))
 }
 
+/// A rollout's metadata, ready for backfill to write.
+#[derive(Debug, Clone)]
+pub struct BackfillRow {
+    /// Metadata extracted from the rollout.
+    pub metadata: ThreadMetadata,
+    /// Memory mode that seeds a new row, or updates a legacy thread's row.
+    pub memory_mode: String,
+}
+
 /// Statistics about a backfill operation.
 #[derive(Debug, Clone)]
 pub struct BackfillStats {
